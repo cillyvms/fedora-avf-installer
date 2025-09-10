@@ -39,7 +39,6 @@ CHECKSUM_FILE="Fedora-Container-42-1.1-aarch64-CHECKSUM"
 ROOTFS_BLOB_HASH="cfc0be9fb5518ec8eb4521cdb4dc2ee14df42924e0f468d24a8e6cfbdda5fdc9"
 # directories need a . at the end for cp to copy the contents instead of the directory itself
 PRESERVED_PATHS=(
-    /etc/fstab
     /etc/systemd/system/avahi_ttyd.service
     /etc/systemd/system/backup_mount.service
     /etc/systemd/system/ttyd.service
@@ -99,7 +98,7 @@ stage1() {
     chmod +x "$SCRIPT_PATH"
 
     apt update
-    apt install -y jq
+    apt install -y jq dosfstools
 
     cd "$WORKING_DIRECTORY"
 
@@ -132,13 +131,21 @@ stage1() {
     cd "$WORKING_DIRECTORY"
 
     echo Creating a fedora partition...
-    fallocate -l 2G "$VM_INSTALL_DIR/fedora_root_part"
+    fallocate -l 256M "$VM_INSTALL_DIR/efi_part"
+    fallocate -l 4G "$VM_INSTALL_DIR/fedora_root_part"
     jq '.disks+=[{
         "partitions": [
             {
+                "label": "FEDORA_ESP",
+                "path": "$PAYLOAD_DIR/efi_part",
+                "writable": true,
+                "guid": "c69683ad-c208-45f7-8c21-b39741b7b332"
+            },
+            {
                 "label": "FEDORA_ROOT",
                 "path": "$PAYLOAD_DIR/fedora_root_part",
-                "writable": true
+                "writable": true,
+                "guid": "bd6ad4ae-fd47-458e-89fa-b0d6a170ec6b"
             }
         ],
         "writable": true
@@ -154,10 +161,14 @@ stage1() {
 
 stage2() {
     echo Formatting the fedora partition...
+    FEDORA_ESP_PART_DEVICE=$(realpath /dev/disk/by-partlabel/FEDORA_ESP)
     FEDORA_PART_DEVICE=$(realpath /dev/disk/by-partlabel/FEDORA_ROOT)
+    mkfs.vfat -F 32 "$FEDORA_ESP_PART_DEVICE"
     mkfs.ext4 "$FEDORA_PART_DEVICE"
     mkdir -p "$ROOTFS_EXTRACT_DIRECTORY/mnt/install"
     mount "$FEDORA_PART_DEVICE" "$ROOTFS_EXTRACT_DIRECTORY/mnt/install"
+    mkdir -p "$ROOTFS_EXTRACT_DIRECTORY/mnt/install/boot/efi"
+    mount "$FEDORA_ESP_PART_DEVICE" "$ROOTFS_EXTRACT_DIRECTORY/mnt/install/boot/efi"
 
     # Prepare a chroot environment
     mount --bind /dev "$ROOTFS_EXTRACT_DIRECTORY/dev"
@@ -185,9 +196,15 @@ stage2() {
     umount -R "$ROOTFS_EXTRACT_DIRECTORY/mnt/install"
 
     cd "$WORKING_DIRECTORY"
-    jq '.disks=.disks[:-1]' "$VM_INSTALL_DIR/vm_config.json" > vm_config_new.json
+    jq '.disks=[.disks[-1]] | 
+        .disks[0].partitions[1].path="$PAYLOAD_DIR/root_part" |
+        del(.kernel) |
+        del(.initrd) |
+        del(.params)
+    ' "$VM_INSTALL_DIR/vm_config.json" > vm_config_new.json
     cp vm_config_new.json "$VM_INSTALL_DIR/vm_config.json"
     mv "$VM_INSTALL_DIR/fedora_root_part" "$VM_INSTALL_DIR/root_part"
+    rm "$VM_INSTALL_DIR/kernel_extras_part" "$VM_INSTALL_DIR/vmlinuz" "$VM_INSTALL_DIR/initrd.img"
 
     echo
     echo Installation complete! Restart the terminal to boot into Fedora.
@@ -204,8 +221,28 @@ stage3() {
 
     echo Installing system...
     dnf group install --installroot=/mnt/install --use-host-config --assumeyes --exclude=dhcp-client,openssh-server,parted,NetworkManager,dracut-config-rescue,fwupd,plymouth core
-    dnf install --installroot=/mnt/install --use-host-config --assumeyes avahi avahi-tools glibc-all-langpacks libdnf5-plugin-actions bcc \
+    # setup fstab entries
+    ROOT_PART_UUID=$(findmnt --noheadings --output "uuid" /mnt/install)
+    ESP_PART_UUID=$(findmnt --noheadings --output "uuid" /mnt/install/boot/efi)
+    cat > /mnt/install/etc/fstab <<EOF
+UUID=${ROOT_PART_UUID} / ext4 rw,discard,errors=remount-ro,x-systemd.growfs 0 1
+UUID=${ESP_PART_UUID} /boot/efi vfat umask=0077,shortname=winnt 0 2
+EOF
+    # created by anaconda on a regular fedora install
+    cat > /mnt/install/etc/default/grub <<EOF
+GRUB_TIMEOUT=0
+GRUB_DISTRIBUTOR="\$(sed 's, release .*$,,g' /etc/system-release)"
+GRUB_DEFAULT=saved
+GRUB_DISABLE_SUBMENU=true
+GRUB_TERMINAL_OUTPUT="console"
+GRUB_CMDLINE_LINUX="rhgb quiet"
+GRUB_DISABLE_RECOVERY="true"
+GRUB_ENABLE_BLSCFG=true
+GRUB_DISABLE_OS_PROBER=true
+EOF
+    dnf install --installroot=/mnt/install --use-host-config --assumeyes avahi avahi-tools glibc-all-langpacks bcc \
         acl attr bash-color-prompt bzip2 chrony file gnupg2 lsof man-pages pciutils systemd-oomd-defaults tree tar unzip usbutils which zip
+    dnf install --installroot=/mnt/install --use-host-config --assumeyes --setopt=install_weak_deps=False kernel grubby grub2-efi-aa64
 
     cd /mnt/install
 
@@ -231,9 +268,6 @@ enable ttyd.service
 enable virtiofs.service
 enable virtiofs_internal.service
 EOF
-
-    # the initramfs resolves the immediate destination of /sbin/init resulting in /newroot/../lib/systemd/systemd
-    echo "post_transaction:systemd:in::/usr/bin/ln -sf /lib/systemd/systemd /sbin/init" > etc/dnf/libdnf5-plugins/actions.d/initramfs.actions
 }
 
 stage4() {
@@ -252,9 +286,6 @@ EOF
     echo "LANG=en_US.UTF-8" > /etc/locale.conf
     # debian image doesn't have an explicit hostname set but defaults to localhost
     echo "localhost" > /etc/hostname
-
-    # fix symlink after first install of systemd
-    ln -sf /lib/systemd/systemd /sbin/init
 
     adduser -g users -G wheel droid
     echo "droid ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
@@ -283,6 +314,9 @@ EOF
 
     # dont enable SELinux enforcement yet
     sed -i -e 's/SELINUX=enforcing/SELINUX=permissive/' /etc/selinux/config
+
+    # copy grub to default efi boot path so it gets picked up by u-boot
+    cp /boot/efi/EFI/fedora/grubaa64.efi /boot/efi/EFI/BOOT/BOOTAA64.EFI
 
     systemctl preset-all
 }
